@@ -1084,6 +1084,7 @@ fn a_window_updates_a_users_service_over_its_link_from_the_build_index() {
 		every: false,
 		pair: None,
 		bound: true,
+		reverse_forward: true,
 		legacy_until: stencil_net::LEGACY_UNTIL,
 	};
 
@@ -1827,6 +1828,7 @@ fn a_fresh_device_pairs_once_with_a_code_and_reconnects_without_it() {
 		every: false,
 		pair,
 		bound: true,
+		reverse_forward: true,
 		legacy_until: stencil_net::LEGACY_UNTIL,
 	};
 	let listed = || {

@@ -179,6 +179,33 @@ message Opened {
   string error = 1;
 }
 
+// The first frame of a bidirectional stream the host opens beside control
+// once accepted, asking the client to listen briefly on its own loopback
+// interface and forward accepted connections back over `Open.Dial` to
+// `127.0.0.1:port` on the host (e.g. for OAuth loopback callbacks).
+message ReverseOpen {
+  // Listen on `127.0.0.1:port` on the client for up to `ttl_ms` and at
+  // most `max_conns` connections (0 selects safe defaults). Privileged
+  // ports (< 1024) are refused.
+  message Listen {
+    uint32 port = 1;
+    uint32 ttl_ms = 2;
+    uint32 max_conns = 3;
+  }
+
+  oneof kind {
+    Listen listen = 1;
+  }
+}
+
+// The client's answer to a `ReverseOpen`: the first frame it sends back
+// on that stream.
+message ReverseOpened {
+  // Why it did not bind (privileged port, port in use, limit reached);
+  // empty when the client is listening.
+  string error = 1;
+}
+
 // What the server answers before the client is authenticated.
 message ServerMsg {
   // Sign the transcript with offered key `key`.
