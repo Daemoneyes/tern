@@ -76,6 +76,9 @@ message ClientMsg {
     // (`"zstd"`), for the host to pick one (`Accepted.compress`). Empty, as
     // from builds before it: the host sends it raw.
     repeated string compress = 10;
+    // Whether the client accepts `ReverseOpen` streams on this link
+    // (`remote_reverse_forward`). False on older clients and auxiliary links.
+    bool reverse_forward = 11;
   }
   // The signature the challenge asked for (over the challenged
   // transcript, `remote::profile::DOMAIN`).

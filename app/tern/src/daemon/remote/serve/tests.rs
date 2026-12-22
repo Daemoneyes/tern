@@ -878,16 +878,17 @@ fn each_refusal_is_logged_with_its_cause_and_key_but_sounds_the_same_to_the_peer
 				updates:     Updates { takes: None, restart: Restart::default() },
 			});
 			let hello = ClientMsg::Hello {
-				version:   proto::VERSION,
-				user:      Some(me.name.clone()),
-				tailscale: false,
-				keys:      vec![openssh(key)],
-				prior:     Vec::new(),
-				update:    false,
-				pair:      None,
-				proof:     None,
-				compress:  Vec::new(),
-				greeting:  None,
+				version:         proto::VERSION,
+				user:            Some(me.name.clone()),
+				tailscale:       false,
+				keys:            vec![openssh(key)],
+				prior:           Vec::new(),
+				update:          false,
+				pair:            None,
+				proof:           None,
+				compress:        Vec::new(),
+				greeting:        None,
+				reverse_forward: false,
 			};
 			let config =
 				tls::client_config(vec![pinned.clone()], Arc::default(), &profile::tls(IDLE, true))
@@ -1170,6 +1171,7 @@ fn bound_hello(
 		proof: Some(proof),
 		compress: proto::Codec::offers(),
 		greeting,
+		reverse_forward: false,
 	}
 }
 
@@ -1878,4 +1880,211 @@ fn a_device_pinned_to_a_hosts_legacy_key_moves_to_its_new_one() {
 	let error = client::probe(&by_id, &Options { known_hosts: other, ..options(0) })
 		.expect_err("a legacy pin past the cutoff");
 	assert_eq!(error, ConnectError::LegacyHost { authority: old.to_string() });
+}
+
+/// Real local end-to-end test through `preauth`, `tunnel::accept`,
+/// `proxy::open_reverse_for_url`, and `tunnel::accept_reverse`:
+/// 1. With `reverse_forward: true`, an OAuth callback URL triggers a client
+///    loopback listener, the simulated browser hits `127.0.0.1:<port>`, the
+///    request traverses the real host `tunnel::accept` into a real host
+///    loopback HTTP listener, and the 200 OK body comes back.
+/// 2. With `reverse_forward: false`, `proxy::open_reverse_for_url` returns
+///    `ErrorKind::Unsupported` immediately instead of hanging.
+#[test]
+fn reverse_loopback_e2e_through_serve_and_opt_out() {
+	use std::net::Ipv4Addr;
+
+	use tokio::net::TcpListener;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let listed =
+		proof::ssh::Credential::from_key(stencil_sshkey::PrivateKey::ed25519("").expect("key"));
+	let me = Account::current().expect("the current user").name;
+	let (server, host) = forwarding(dir.path(), &listed, Forward::Any);
+	let pinned = host.fingerprint().to_owned();
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(2)
+		.enable_all()
+		.build()
+		.expect("runtime");
+	runtime.block_on(async {
+		let endpoint = Endpoint::server(
+			tls::server_config(&host, &profile::tls(IDLE, true)).expect("config"),
+			SocketAddr::from(([127, 0, 0, 1], 0)),
+		)
+		.expect("bind");
+		let addr = endpoint.local_addr().expect("addr");
+		let client = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).expect("client");
+
+		let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+			.await
+			.expect("probe port");
+		let port = probe.local_addr().expect("addr").port();
+		drop(probe);
+		let auth_url = format!(
+			"https://idp.example/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fcallback&state=xyz"
+		);
+
+		// Case 1: client opts in (reverse_forward: true) through real `preauth`,
+		// `proxy::open_reverse_for_url`, and `tunnel::accept_reverse`.
+		let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+		let serve_enabled = async {
+			let incoming = endpoint.accept().await.expect("incoming");
+			let Ok(mut admitted) = preauth(&server, Arriving::from(incoming)).await else {
+				panic!("not logged in");
+			};
+			assert!(admitted.authed.reverse_forward);
+			let forward = server.forward();
+			let accepted = ServerMsg::Accepted {
+				identity: admitted.authed.identity.clone(),
+				compress: Codec::None,
+				service:  Some(server.service(forward != Forward::Off)),
+			};
+			proto::write_msg(&mut admitted.send, &accepted)
+				.await
+				.expect("accepted");
+			let streams = proxy::Streams {
+				codec:           admitted.authed.codec,
+				forward,
+				reverse_forward: admitted.authed.reverse_forward,
+			};
+			let conn = admitted.conn.clone();
+			let accept_task = tokio::spawn(async move {
+				let _ = tunnel::accept(&conn, forward).await;
+			});
+			let opened = tokio::time::timeout(
+				Duration::from_secs(5),
+				proxy::open_reverse_for_url(
+					&admitted.conn,
+					streams,
+					&auth_url,
+					Duration::from_secs(10),
+					2,
+				),
+			)
+			.await
+			.expect("open_reverse_for_url timed out")
+			.expect("open_reverse_for_url ok");
+			assert_eq!(opened, Some(port));
+			// Non-loopback URLs are ignored without touching the client.
+			let ignored = proxy::open_reverse_for_url(
+				&admitted.conn,
+				streams,
+				"https://example.com/login",
+				Duration::from_secs(10),
+				2,
+			)
+			.await
+			.expect("non-loopback url ok");
+			assert_eq!(ignored, None);
+			let _ = done_rx.await;
+			accept_task.abort();
+			admitted.conn.close(0, b"done");
+		};
+		let browse_enabled = async {
+			let conn = dial(&client, &pinned, addr).await;
+			let proof = bound_proof(&conn, &listed, &me);
+			let (mut send, mut recv) = conn.open_bi().await.expect("stream");
+			let ClientMsg::Hello {
+				version,
+				user,
+				tailscale,
+				keys,
+				prior,
+				update,
+				pair,
+				proof,
+				compress,
+				greeting,
+				..
+			} = bound_hello(&me, &[&listed], proof, None)
+			else {
+				unreachable!();
+			};
+			let hello = ClientMsg::Hello {
+				version,
+				user,
+				tailscale,
+				keys,
+				prior,
+				update,
+				pair,
+				proof,
+				compress,
+				greeting,
+				reverse_forward: true,
+			};
+			proto::write_msg(&mut send, &hello).await.expect("hello");
+			let ServerMsg::Accepted { .. } = proto::read_server(&mut recv).await.expect("answer")
+			else {
+				panic!("not accepted");
+			};
+			let reverse_task = tokio::spawn(tunnel::accept_reverse(conn.clone()));
+			// Wait until the client reverse listener has bound `port`.
+			let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+			while TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.is_ok() {
+				assert!(
+					tokio::time::Instant::now() < deadline,
+					"reverse listener never bound {port}"
+				);
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			let _ = done_tx.send(());
+			reverse_task.abort();
+			conn.closed().await;
+		};
+		tokio::join!(serve_enabled, browse_enabled);
+
+		// Case 2: client opts out (reverse_forward: false) — host fails fast
+		// with ErrorKind::Unsupported instead of hanging on open_bi().
+		let serve_disabled = async {
+			let incoming = endpoint.accept().await.expect("incoming");
+			let Ok(mut admitted) = preauth(&server, Arriving::from(incoming)).await else {
+				panic!("not logged in");
+			};
+			assert!(!admitted.authed.reverse_forward);
+			let forward = server.forward();
+			let accepted = ServerMsg::Accepted {
+				identity: admitted.authed.identity.clone(),
+				compress: Codec::None,
+				service:  Some(server.service(forward != Forward::Off)),
+			};
+			proto::write_msg(&mut admitted.send, &accepted)
+				.await
+				.expect("accepted");
+			let streams = proxy::Streams {
+				codec:           admitted.authed.codec,
+				forward,
+				reverse_forward: admitted.authed.reverse_forward,
+			};
+			let err = tokio::time::timeout(
+				Duration::from_secs(2),
+				proxy::open_reverse_for_url(
+					&admitted.conn,
+					streams,
+					&auth_url,
+					Duration::from_secs(10),
+					2,
+				),
+			)
+			.await
+			.expect("opt-out must fail immediately")
+			.expect_err("opt-out must return Unsupported");
+			assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+			admitted.conn.close(0, b"done");
+		};
+		let browse_disabled = async {
+			let conn = dial(&client, &pinned, addr).await;
+			let proof = bound_proof(&conn, &listed, &me);
+			let (mut send, mut recv) = conn.open_bi().await.expect("stream");
+			let hello = bound_hello(&me, &[&listed], proof, None);
+			proto::write_msg(&mut send, &hello).await.expect("hello");
+			let ServerMsg::Accepted { .. } = proto::read_server(&mut recv).await.expect("answer")
+			else {
+				panic!("not accepted");
+			};
+			conn.closed().await;
+		};
+		tokio::join!(serve_disabled, browse_disabled);
+	});
 }

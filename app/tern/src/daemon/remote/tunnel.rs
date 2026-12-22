@@ -51,6 +51,41 @@ const DEFAULT_REVERSE_MAX_CONNS: u32 = 16;
 const MAX_REVERSE_MAX_CONNS: u32 = 64;
 /// Hard ceiling on concurrent reverse listeners per connection.
 const MAX_REVERSE_LISTENERS: usize = 4;
+/// Hard ceiling on live/pending forwarded reverse sockets across all
+/// listeners on a single connection.
+const MAX_REVERSE_ACTIVE_CONNS: usize = 32;
+
+/// If `url` is an `http`/`https` URL whose `redirect_uri` query parameter
+/// targets `http://127.0.0.1:<port>` or `http://localhost:<port>` on an
+/// unprivileged port (`>= MIN_REVERSE_PORT`), returns that port.
+/// Never logs URL query parameters or secrets.
+#[cfg(any(hosts, test))]
+pub(super) fn loopback_redirect_port(url: &str) -> Option<u16> {
+	let parsed = url::Url::parse(url).ok()?;
+	if !matches!(parsed.scheme(), "http" | "https") {
+		return None;
+	}
+	for (key, value) in parsed.query_pairs() {
+		if key != "redirect_uri" {
+			continue;
+		}
+		let Ok(redirect) = url::Url::parse(&value) else {
+			continue;
+		};
+		if redirect.scheme() != "http" {
+			continue;
+		}
+		let is_loopback = matches!(redirect.host_str(), Some("127.0.0.1" | "localhost"));
+		if !is_loopback {
+			continue;
+		}
+		let port = redirect.port()?;
+		if port >= MIN_REVERSE_PORT {
+			return Some(port);
+		}
+	}
+	None
+}
 
 /// Opens a stream on `conn` to `host`'s TCP `port`, connected from the
 /// host: the stream's halves, once the host connected.
@@ -200,14 +235,18 @@ pub(super) async fn open_reverse(
 	ttl: Duration,
 	max_conns: u32,
 ) -> io::Result<()> {
-	let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
 	let ttl_ms = u32::try_from(ttl.as_millis()).unwrap_or(u32::MAX);
 	let msg = ReverseOpen::Listen { port, ttl_ms, max_conns };
-	proto::write_msg(&mut send, &msg).await?;
-	match proto::read_reverse_opened(&mut recv).await? {
-		ReverseOpened(Ok(())) => Ok(()),
-		ReverseOpened(Err(why)) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, why)),
-	}
+	tokio::time::timeout(OPEN_WAIT, async {
+		let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+		proto::write_msg(&mut send, &msg).await?;
+		match proto::read_reverse_opened(&mut recv).await? {
+			ReverseOpened(Ok(())) => Ok(()),
+			ReverseOpened(Err(why)) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, why)),
+		}
+	})
+	.await
+	.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reverse open timed out"))?
 }
 
 /// Accepts [`ReverseOpen`] streams the host opens on `conn` and serves
@@ -216,26 +255,30 @@ pub(super) async fn accept_reverse(conn: Conn) {
 	// Clients default to 0 server-initiated bidi streams in `stencil-net`;
 	// grant just enough credit for concurrent reverse-open control streams.
 	conn.set_stream_limits(MAX_REVERSE_LISTENERS as u32 * 2, 1 << 16);
-	let permits = Arc::new(Semaphore::new(MAX_REVERSE_LISTENERS));
+	let listener_permits = Arc::new(Semaphore::new(MAX_REVERSE_LISTENERS));
+	let conn_permits = Arc::new(Semaphore::new(MAX_REVERSE_ACTIVE_CONNS));
 	while let Ok((send, recv)) = conn.accept_bi().await {
 		let conn = conn.clone();
-		let permits = Arc::clone(&permits);
+		let listener_permits = Arc::clone(&listener_permits);
+		let conn_permits = Arc::clone(&conn_permits);
 		tokio::spawn(tracing::Instrument::instrument(
-			serve_reverse(conn, send, recv, permits),
+			serve_reverse(conn, send, recv, listener_permits, conn_permits),
 			tracing::debug_span!("remote_reverse_tunnel"),
 		));
 	}
 }
 
 /// Serves one [`ReverseOpen`] stream from the host: validates the port,
-/// acquires a listener slot, binds `127.0.0.1:port`, answers
-/// [`ReverseOpened`], then forwards up to `max_conns` connections back to
-/// the host until `ttl` expires or `conn` closes.
+/// acquires a listener slot, binds `127.0.0.1:port`, starts the TTL
+/// deadline at bind, answers [`ReverseOpened`], then forwards up to
+/// `max_conns` connections back to the host (bounded by `conn_permits`
+/// across the connection) until the deadline expires or `conn` closes.
 async fn serve_reverse(
 	conn: Conn,
 	mut send: SendStream,
 	mut recv: RecvStream,
-	permits: Arc<Semaphore>,
+	listener_permits: Arc<Semaphore>,
+	conn_permits: Arc<Semaphore>,
 ) {
 	let request = match tokio::time::timeout(OPEN_WAIT, proto::read_reverse_open(&mut recv)).await {
 		Ok(Ok(req)) => req,
@@ -252,18 +295,24 @@ async fn serve_reverse(
 	};
 	let ReverseOpen::Listen { port, ttl_ms, max_conns } = request;
 	if port < MIN_REVERSE_PORT {
-		let _ = proto::write_msg(
-			&mut send,
-			&ReverseOpened(Err(format!("refusing privileged port {port}"))),
+		let _ = tokio::time::timeout(
+			OPEN_WAIT,
+			proto::write_msg(
+				&mut send,
+				&ReverseOpened(Err(format!("refusing privileged port {port}"))),
+			),
 		)
 		.await;
 		let _ = send.finish();
 		return;
 	}
-	let Ok(permit) = permits.try_acquire_owned() else {
-		let _ = proto::write_msg(
-			&mut send,
-			&ReverseOpened(Err(String::from("too many active reverse listeners"))),
+	let Ok(permit) = listener_permits.try_acquire_owned() else {
+		let _ = tokio::time::timeout(
+			OPEN_WAIT,
+			proto::write_msg(
+				&mut send,
+				&ReverseOpened(Err(String::from("too many active reverse listeners"))),
+			),
 		)
 		.await;
 		let _ = send.finish();
@@ -272,19 +321,18 @@ async fn serve_reverse(
 	let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
 		Ok(listener) => listener,
 		Err(error) => {
-			let _ = proto::write_msg(
-				&mut send,
-				&ReverseOpened(Err(format!("cannot bind 127.0.0.1:{port}: {error}"))),
+			let _ = tokio::time::timeout(
+				OPEN_WAIT,
+				proto::write_msg(
+					&mut send,
+					&ReverseOpened(Err(format!("cannot bind 127.0.0.1:{port}: {error}"))),
+				),
 			)
 			.await;
 			let _ = send.finish();
 			return;
 		},
 	};
-	if proto::write_msg(&mut send, &ReverseOpened(Ok(()))).await.is_err() {
-		return;
-	}
-	let _ = send.finish();
 
 	let ttl = if ttl_ms == 0 {
 		DEFAULT_REVERSE_TTL
@@ -296,24 +344,46 @@ async fn serve_reverse(
 	} else {
 		max_conns.min(MAX_REVERSE_MAX_CONNS)
 	};
+	// Start the TTL deadline immediately after bind so a stalled ack write
+	// cannot keep the loopback port or listener slot open past `ttl`.
+	let deadline = tokio::time::Instant::now() + ttl;
+	let ack = tokio::time::timeout_at(deadline, async {
+		proto::write_msg(&mut send, &ReverseOpened(Ok(()))).await?;
+		let _ = send.finish();
+		io::Result::Ok(())
+	})
+	.await;
+	if !matches!(ack, Ok(Ok(()))) {
+		let _ = send.reset(0u32.into());
+		drop(listener);
+		drop(permit);
+		return;
+	}
+
 	tracing::debug!(port, ttl_ms = ttl.as_millis(), max_conns, "reverse loopback listener open");
-	let deadline = tokio::time::sleep(ttl);
-	tokio::pin!(deadline);
+	let sleep = tokio::time::sleep_until(deadline);
+	tokio::pin!(sleep);
 	let mut accepted: u32 = 0;
 	loop {
 		tokio::select! {
 			biased;
 			_ = conn.closed() => break,
-			() = &mut deadline => break,
+			() = &mut sleep => break,
 			incoming = listener.accept() => {
 				let Ok((tcp, _)) = incoming else {
 					break;
 				};
+				let Ok(conn_permit) = conn_permits.clone().try_acquire_owned() else {
+					tracing::debug!(port, "reverse forwarded connection limit reached");
+					drop(tcp);
+					continue;
+				};
 				let _ = tcp.set_nodelay(true);
 				let conn = conn.clone();
 				tokio::spawn(async move {
-					match open(&conn, "127.0.0.1", port).await {
-						Ok((send, recv)) => {
+					let _conn_permit = conn_permit;
+					match tokio::time::timeout(OPEN_WAIT, open(&conn, "127.0.0.1", port)).await {
+						Ok(Ok((send, recv))) => {
 							let outcome = splice(tcp, send, recv).await;
 							tracing::debug!(
 								port,
@@ -321,8 +391,11 @@ async fn serve_reverse(
 								"reverse forwarded connection closed"
 							);
 						},
-						Err(error) => {
+						Ok(Err(error)) => {
 							tracing::debug!(port, kind = ?error.kind(), "reverse dial failed");
+						},
+						Err(_) => {
+							tracing::debug!(port, "reverse dial timed out");
 						},
 					}
 				});
@@ -401,29 +474,98 @@ mod tests {
 		}
 	}
 
-	async fn free_port() -> u16 {
-		let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+	/// Binds an ephemeral loopback port held by the caller so the port
+	/// cannot be stolen before the duplicate-bind assertion runs.
+	async fn hold_ephemeral_port() -> (TcpListener, u16) {
+		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 			.await
 			.expect("bind");
-		l.local_addr().expect("addr").port()
+		let port = listener.local_addr().expect("addr").port();
+		(listener, port)
+	}
+
+	/// Polls until `127.0.0.1:port` can be bound again, avoiding fixed sleeps.
+	async fn wait_port_free(port: u16, limit: Duration) {
+		let deadline = tokio::time::Instant::now() + limit;
+		loop {
+			if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+				drop(listener);
+				return;
+			}
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"port {port} remained bound after {limit:?}"
+			);
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	}
+
+	/// Reads from `recv` until the HTTP header terminator (`\r\n\r\n`) arrives.
+	async fn read_http_head(recv: &mut RecvStream) -> String {
+		let mut data = Vec::new();
+		let mut chunk = [0u8; 128];
+		while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+			let n = recv
+				.read(&mut chunk)
+				.await
+				.expect("read")
+				.expect("unexpected EOF before HTTP head");
+			data.extend_from_slice(&chunk[..n]);
+			assert!(data.len() <= 4096, "HTTP head too large");
+		}
+		String::from_utf8(data).expect("utf8")
+	}
+
+	#[test]
+	fn loopback_redirect_port_parses_only_unprivileged_loopback_http() {
+		assert_eq!(
+			loopback_redirect_port(
+				"https://idp.example/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A8085%2Fcb&state=secret"
+			),
+			Some(8085)
+		);
+		assert_eq!(
+			loopback_redirect_port(
+				"https://idp.example/auth?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcb"
+			),
+			Some(1455)
+		);
+		assert_eq!(
+			loopback_redirect_port(
+				"https://idp.example/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A80%2Fcb"
+			),
+			None
+		);
+		assert_eq!(
+			loopback_redirect_port(
+				"https://idp.example/auth?redirect_uri=https%3A%2F%2F127.0.0.1%3A8085%2Fcb"
+			),
+			None
+		);
+		assert_eq!(
+			loopback_redirect_port(
+				"https://idp.example/auth?redirect_uri=https%3A%2F%2Fevil.example%3A8085%2Fcb"
+			),
+			None
+		);
+		assert_eq!(loopback_redirect_port("not a url"), None);
 	}
 
 	#[tokio::test]
 	async fn reverse_refuses_duplicate_port_bind() {
 		let TestPair { host, client, .. } = quic_pair().await;
-		let port = free_port().await;
+		let (held, port) = hold_ephemeral_port().await;
 		let client_task = tokio::spawn(accept_reverse(client.clone()));
 
-		tokio::time::timeout(Duration::from_secs(5), open_reverse(&host, port, Duration::from_secs(5), 2))
-			.await
-			.expect("open_reverse timed out")
-			.expect("reverse open");
-
-		let busy = tokio::time::timeout(Duration::from_secs(5), open_reverse(&host, port, Duration::from_secs(5), 1))
-			.await
-			.expect("second open_reverse timed out");
+		let busy = tokio::time::timeout(
+			Duration::from_secs(5),
+			open_reverse(&host, port, Duration::from_secs(5), 1),
+		)
+		.await
+		.expect("open_reverse timed out");
 		assert!(busy.is_err(), "port already bound must fail");
 
+		drop(held);
 		client_task.abort();
 		host.close(0, b"done");
 		client.close(0, b"done");
@@ -449,29 +591,34 @@ mod tests {
 	#[tokio::test]
 	async fn reverse_listener_closes_on_ttl_and_connection_close() {
 		let TestPair { host, client, .. } = quic_pair().await;
-		let port = free_port().await;
+		let (probe, port) = hold_ephemeral_port().await;
+		drop(probe);
 		let client_task = tokio::spawn(accept_reverse(client.clone()));
 
-		tokio::time::timeout(Duration::from_secs(5), open_reverse(&host, port, Duration::from_millis(120), 4))
-			.await
-			.expect("open_reverse timed out")
-			.expect("reverse open");
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			open_reverse(&host, port, Duration::from_millis(120), 4),
+		)
+		.await
+		.expect("open_reverse timed out")
+		.expect("reverse open");
 		// While open, re-binding the same port fails.
 		assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.is_err());
 
 		// After TTL expires, listener is dropped and port is free again.
-		tokio::time::sleep(Duration::from_millis(250)).await;
-		assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.is_ok());
+		wait_port_free(port, Duration::from_secs(3)).await;
 
 		// Open again and close the QUIC connection: listener drops right away.
-		tokio::time::timeout(Duration::from_secs(5), open_reverse(&host, port, Duration::from_secs(30), 4))
-			.await
-			.expect("second open_reverse timed out")
-			.expect("reverse open");
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			open_reverse(&host, port, Duration::from_secs(30), 4),
+		)
+		.await
+		.expect("second open_reverse timed out")
+		.expect("reverse open");
 		assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.is_err());
 		host.close(0, b"bye");
-		tokio::time::sleep(Duration::from_millis(150)).await;
-		assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.is_ok());
+		wait_port_free(port, Duration::from_secs(3)).await;
 
 		client_task.abort();
 		client.close(0, b"bye");
@@ -480,7 +627,8 @@ mod tests {
 	#[tokio::test]
 	async fn reverse_forwards_data_through_splice() {
 		let TestPair { host, client, .. } = quic_pair().await;
-		let port = free_port().await;
+		let (probe, port) = hold_ephemeral_port().await;
+		drop(probe);
 		let client_task = tokio::spawn(accept_reverse(client.clone()));
 
 		// Host-side mock: accept the `Open::Dial` stream directly and reply
@@ -495,19 +643,20 @@ mod tests {
 				assert_eq!(target, "127.0.0.1");
 				assert_eq!(target_port, port);
 				proto::write_msg(&mut send, &Opened(Ok(()))).await.expect("opened");
-				let mut buf = [0u8; 64];
-				let n = recv.read(&mut buf).await.expect("read").expect("bytes");
-				let req = std::str::from_utf8(&buf[..n]).expect("utf8");
+				let req = read_http_head(&mut recv).await;
 				assert!(req.contains("GET /callback?code=abc"), "{req}");
 				send.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello").await.expect("write");
 				send.finish().expect("finish");
 			}
 		});
 
-		tokio::time::timeout(Duration::from_secs(5), open_reverse(&host, port, Duration::from_secs(5), 1))
-			.await
-			.expect("open_reverse timed out")
-			.expect("reverse open");
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			open_reverse(&host, port, Duration::from_secs(5), 1),
+		)
+		.await
+		.expect("open_reverse timed out")
+		.expect("reverse open");
 
 		// Simulate local Chrome hitting `http://127.0.0.1:port/callback?code=abc`.
 		let mut browser = TcpStream::connect((Ipv4Addr::LOCALHOST, port))

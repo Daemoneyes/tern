@@ -56,6 +56,7 @@ pub(super) async fn authenticate(
 		proof: ahead,
 		compress,
 		greeting,
+		reverse_forward,
 	} = proto::read_client(recv).await.map_err(io)?
 	else {
 		return Err(Cause::Handshake(String::from("did not start with hello")));
@@ -148,6 +149,7 @@ pub(super) async fn authenticate(
 							update,
 							greeting,
 							codec,
+							reverse_forward: reverse_forward && !update,
 						});
 					},
 					Some((Err(refusal), target)) => {
@@ -221,7 +223,14 @@ pub(super) async fn authenticate(
 	})?;
 	let principal = proof::ssh::principal(&key);
 	let hop = Hop::new(&principal, Method::SshKey, &from, &server.host, &account.name);
-	Ok(Authed { identity: Identity::chain(prior, hop), account, update, greeting, codec })
+	Ok(Authed {
+		identity: Identity::chain(prior, hop),
+		account,
+		update,
+		greeting,
+		codec,
+		reverse_forward: reverse_forward && !update,
+	})
 }
 
 /// A hello carrying a "Connect from mobile" secret: consumes the offer and

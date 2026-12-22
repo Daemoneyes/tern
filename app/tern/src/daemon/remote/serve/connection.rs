@@ -139,7 +139,8 @@ async fn handle(server: Arc<Server>, direct: Option<Direct>, arriving: Arriving)
 		service:  Some(server.service(forward != Forward::Off)),
 	};
 	if proto::write_msg(&mut send, &accepted).await.is_ok() {
-		let streams = Streams { codec: authed.codec, forward };
+		let streams =
+			Streams { codec: authed.codec, forward, reverse_forward: authed.reverse_forward };
 		let outcome =
 			proxy(&conn, send, recv, attached.daemon, authed.identity, authed.greeting, streams).await;
 		log(
@@ -278,5 +279,7 @@ pub(super) struct Authed {
 	pub(super) greeting: Option<Bytes>,
 	/// What the session's replies go in: the codec picked among those its
 	/// hello offered ([`Codec::None`] for an update).
-	pub(super) codec:    Codec,
+	pub(super) codec:           Codec,
+	/// Whether the client advertised `reverse_forward` in its hello.
+	pub(super) reverse_forward: bool,
 }
