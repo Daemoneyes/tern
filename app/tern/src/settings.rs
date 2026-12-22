@@ -547,6 +547,9 @@ pub struct Settings {
 	/// Which machine browser blocks and inline pages of a remote host's
 	/// panes reach at `localhost` (Settings › Hosts › Browser blocks).
 	pub remote_localhost:        RemoteLocalhost,
+	/// Allow remote hosts to open temporary loopback listeners on this
+	/// machine (`127.0.0.1`) for OAuth callbacks. On by default.
+	pub remote_reverse_forward:  bool = true,
 	/// Programs writing the clipboard and the primary selection (OSC 52,
 	/// OSC 5522), kitty's `clipboard_control` `write-clipboard
 	/// write-primary`. Programs never read them.

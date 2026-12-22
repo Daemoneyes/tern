@@ -1535,6 +1535,7 @@ impl Session {
 		let options = remote::Options {
 			window: self.window_key.clone(),
 			pair: Some(link.secret.clone()),
+			reverse_forward: self.settings.remote_reverse_forward,
 			..remote::Options::default()
 		};
 		let secrets = stencil_secrets::secrets();
@@ -1980,7 +1981,11 @@ impl Session {
 		let window = host.picked.clone().or_else(|| host.key.clone());
 		let tx = self.daemon.attempts.tx.clone();
 		let wake = self.wakes.wake.clone();
-		let options = remote::Options { window: window.unwrap_or(own), ..remote::Options::default() };
+		let options = remote::Options {
+			window: window.unwrap_or(own),
+			reverse_forward: self.settings.remote_reverse_forward,
+			..remote::Options::default()
+		};
 		// A host through the relay: the link to it comes up while the
 		// connection gets ready (at launch, for every restored host).
 		remote::warm_relay(&spec, &options);

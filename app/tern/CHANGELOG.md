@@ -25,6 +25,7 @@ versions (`src/changelog.rs`).
 
 ### Added
 
+- Remote hosts can open temporary loopback listeners on your machine (`127.0.0.1`) so OAuth callbacks redirect back over the remote link (toggle with `remote_reverse_forward`, on by default)
 - **Focus follows mouse**: point at a pane to focus it (Settings › General › Focus follows mouse)
 - **Virtual display**: use a remote GNOME or KDE Wayland desktop whose monitors are off (pick Virtual display in its screen block)
 - **Rendered Markdown diffs**: the eye button in a Markdown diff shows it rendered, with changes marked or side by side

@@ -107,24 +107,28 @@ pub struct Options {
 	/// Offer the bound login ([`profile::ALPN_BOUND`]: the proof goes in
 	/// the hello, a round trip sooner) before the challenged one. On by
 	/// default; off, the client logs in as builds before it did.
-	pub bound:        bool,
+	pub bound:           bool,
+	/// Allow the remote host to open temporary loopback listeners on this
+	/// machine (`127.0.0.1`) for OAuth callbacks. On by default.
+	pub reverse_forward: bool,
 	/// Until when (Unix seconds) legacy Ed25519 host keys are accepted, and
 	/// the old keys by which upgraded hosts vouch for their new ones
 	/// ([`stencil_net::LEGACY_UNTIL`]; tests set their own).
-	pub legacy_until: u64,
+	pub legacy_until:    u64,
 }
 
 impl Default for Options {
 	fn default() -> Self {
 		Self {
-			auth:         Auth::Auto,
-			known_hosts:  super::known_hosts_path().unwrap_or_else(|| PathBuf::from("known_hosts")),
-			timeout:      Duration::from_secs(10),
-			window:       String::new(),
-			every:        cfg!(not(hosts)),
-			pair:         None,
-			bound:        true,
-			legacy_until: stencil_net::LEGACY_UNTIL,
+			auth:            Auth::Auto,
+			known_hosts:     super::known_hosts_path().unwrap_or_else(|| PathBuf::from("known_hosts")),
+			timeout:         Duration::from_secs(10),
+			window:          String::new(),
+			every:           cfg!(not(hosts)),
+			pair:            None,
+			bound:           true,
+			reverse_forward: true,
+			legacy_until:    stencil_net::LEGACY_UNTIL,
 		}
 	}
 }
@@ -1934,6 +1938,12 @@ impl Link {
 				state.serviced(service.unwrap_or_default());
 			}
 			self.tunnels.connected(&conn);
+			if self.options.reverse_forward {
+				tokio::spawn(tracing::Instrument::instrument(
+					super::tunnel::accept_reverse(conn.clone()),
+					tracing::trace_span!("remote_reverse_tunnel"),
+				));
+			}
 			if !greeted {
 				write_frame(&mut send, &hello)
 					.await
