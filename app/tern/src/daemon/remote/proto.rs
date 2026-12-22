@@ -137,7 +137,9 @@ pub(super) enum ClientMsg {
 		compress:  Vec<String>,
 		/// The daemon's hello frame, sent beside `proof` for the host to hand
 		/// to the session first, whichever way the login goes.
-		greeting:  Option<Bytes>,
+		greeting:        Option<Bytes>,
+		/// Whether the client accepts [`ReverseOpen`] streams on this link.
+		reverse_forward: bool,
 	},
 	/// The signature the challenge asked for.
 	Proof {
@@ -383,17 +385,19 @@ impl From<&ClientMsg> for pb::ClientMsg {
 				proof,
 				compress,
 				greeting,
+				reverse_forward,
 			} => client_msg::Kind::Hello(client_msg::Hello {
-				version:   *version,
-				user:      user.clone(),
-				tailscale: *tailscale,
-				keys:      keys.clone(),
-				prior:     prior.iter().map(pbd::Hop::from).collect(),
-				update:    *update,
-				pair:      pair.clone(),
-				proof:     proof.clone(),
-				compress:  compress.clone(),
-				greeting:  greeting.clone(),
+				version:         *version,
+				user:            user.clone(),
+				tailscale:       *tailscale,
+				keys:            keys.clone(),
+				prior:           prior.iter().map(pbd::Hop::from).collect(),
+				update:          *update,
+				pair:            pair.clone(),
+				proof:           proof.clone(),
+				compress:        compress.clone(),
+				greeting:        greeting.clone(),
+				reverse_forward: *reverse_forward,
 			}),
 			ClientMsg::Proof { signature } => {
 				client_msg::Kind::Proof(client_msg::Proof { signature: signature.clone() })
@@ -425,8 +429,9 @@ impl TryFrom<pb::ClientMsg> for ClientMsg {
 				update:    m.update,
 				pair:      m.pair,
 				proof:     m.proof,
-				compress:  m.compress,
-				greeting:  m.greeting,
+				compress:        m.compress,
+				greeting:        m.greeting,
+				reverse_forward: m.reverse_forward,
 			},
 			client_msg::Kind::Proof(m) => Self::Proof { signature: m.signature },
 			client_msg::Kind::Update(m) => Self::Update(m.build.ok_or(DecodeError::Malformed)?.into()),
@@ -1014,8 +1019,9 @@ mod tests {
 				update:    true,
 				pair:      Some(String::from("c2VjcmV0")),
 				proof:     Some(String::from("-----BEGIN SSH SIGNATURE-----")),
-				compress:  Codec::offers(),
-				greeting:  Some(Bytes::from_static(b"\x01\x02")),
+				compress:        Codec::offers(),
+				greeting:        Some(Bytes::from_static(b"\x01\x02")),
+				reverse_forward: true,
 			},
 			ClientMsg::Proof { signature: String::from("-----BEGIN SSH SIGNATURE-----") },
 			ClientMsg::Update(build()),
@@ -1106,12 +1112,13 @@ mod tests {
 		write_frame(&mut buf, &old_hello.encode_to_vec())
 			.await
 			.expect("write");
-		let ClientMsg::Hello { update, pair, proof, greeting, compress, .. } =
+		let ClientMsg::Hello { update, pair, proof, greeting, compress, reverse_forward, .. } =
 			read_client(&mut buf.as_slice()).await.expect("read")
 		else {
 			panic!("not a hello");
 		};
 		assert!(!update, "an older client never asks for an update");
+		assert!(!reverse_forward, "an older client does not advertise reverse forwarding");
 		assert_eq!(pair, None, "an older client never pairs");
 		assert_eq!((proof, greeting), (None, None), "an older client sends no proof ahead");
 		assert_eq!(Codec::pick(&compress), Codec::None, "an older client is sent raw frames");

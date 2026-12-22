@@ -56,6 +56,7 @@ pub(super) async fn authenticate(
 		proof: ahead,
 		compress,
 		greeting,
+		reverse_forward,
 	} = proto::read_client(recv).await.map_err(io)?
 	else {
 		return Err(Cause::Handshake(String::from("did not start with hello")));
@@ -149,6 +150,7 @@ pub(super) async fn authenticate(
 							update,
 							greeting,
 							codec,
+							reverse_forward: reverse_forward && !update,
 						});
 					},
 					Some((Err(refusal), target)) => {
@@ -229,6 +231,7 @@ pub(super) async fn authenticate(
 		update,
 		greeting,
 		codec,
+		reverse_forward: reverse_forward && !update,
 	})
 }
 

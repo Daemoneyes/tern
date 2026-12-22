@@ -113,7 +113,9 @@ pub struct Options {
 	/// default; off, the client logs in as builds before it did.
 	pub bound:           bool,
 	/// Allow the remote host to open temporary loopback listeners on this
-	/// machine (`127.0.0.1`) for OAuth callbacks. On by default.
+	/// machine (`127.0.0.1`) for OAuth callbacks. Off on `Options::default()`
+	/// so auxiliary links stay fail-closed; primary links pass
+	/// `Settings::remote_reverse_forward` (on by default).
 	pub reverse_forward: bool,
 	/// Until when (Unix seconds) legacy Ed25519 host keys are accepted, and
 	/// the old keys by which upgraded hosts vouch for their new ones
@@ -131,7 +133,7 @@ impl Default for Options {
 			every:           cfg!(not(hosts)),
 			pair:            None,
 			bound:           true,
-			reverse_forward: true,
+			reverse_forward: false,
 			legacy_until:    stencil_net::LEGACY_UNTIL,
 		}
 	}
@@ -2116,6 +2118,7 @@ impl Link {
 				proto::Codec::offers()
 			},
 			greeting,
+			reverse_forward: self.options.reverse_forward && !self.update,
 		};
 		let (mut send, mut recv) = greet(&conn, early, &message)
 			.await

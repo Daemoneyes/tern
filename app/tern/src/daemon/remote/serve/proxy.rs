@@ -234,9 +234,61 @@ impl Lanes {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Streams {
 	/// The codec of the replies.
-	pub(super) codec:   Codec,
+	pub(super) codec:           Codec,
 	/// Where the tunnel streams the client opens may connect.
-	pub(super) forward: Forward,
+	pub(super) forward:         Forward,
+	/// Whether the client advertised `reverse_forward` in its hello.
+	pub(super) reverse_forward: bool,
+}
+
+/// Asks the client on `conn` to open a temporary loopback listener on `port`
+/// if and only if the client advertised `reverse_forward` in its hello and
+/// this host's policy allows forwarding.
+///
+/// # Errors
+/// When forwarding is unavailable or the client refused/could not bind `port`.
+#[cfg(hosts)]
+pub(super) async fn request_reverse(
+	conn: &Conn,
+	streams: Streams,
+	port: u16,
+	ttl: std::time::Duration,
+	max_conns: u32,
+) -> io::Result<()> {
+	if streams.forward == Forward::Off {
+		return Err(io::Error::new(
+			io::ErrorKind::PermissionDenied,
+			"this host's access policy forwards no connections",
+		));
+	}
+	if !streams.reverse_forward {
+		return Err(io::Error::new(
+			io::ErrorKind::Unsupported,
+			"client does not accept reverse loopback forwarding on this link",
+		));
+	}
+	tunnel::open_reverse(conn, port, ttl, max_conns).await
+}
+
+/// If `url` carries an OAuth-style `redirect_uri` pointing at `127.0.0.1` or
+/// `localhost` on an unprivileged port, requests a temporary loopback listener
+/// on the client via [`request_reverse`]. Never logs query secrets.
+///
+/// # Errors
+/// When the client refused/could not bind the port or forwarding is unavailable.
+#[cfg(hosts)]
+pub(super) async fn open_reverse_for_url(
+	conn: &Conn,
+	streams: Streams,
+	url: &str,
+	ttl: std::time::Duration,
+	max_conns: u32,
+) -> io::Result<Option<u16>> {
+	let Some(port) = tunnel::loopback_redirect_port(url) else {
+		return Ok(None);
+	};
+	request_reverse(conn, streams, port, ttl, max_conns).await?;
+	Ok(Some(port))
 }
 
 /// Relays between the client and its daemon until either leaves: requests
@@ -254,7 +306,7 @@ pub(super) async fn proxy(
 	greeting: Option<Bytes>,
 	streams: Streams,
 ) -> io::Result<()> {
-	let Streams { codec, forward } = streams;
+	let Streams { codec, forward, .. } = streams;
 	#[cfg(unix)]
 	let (from_daemon, to_daemon) = daemon.into_split();
 	#[cfg(windows)]
